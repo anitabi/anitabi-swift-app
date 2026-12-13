@@ -118,6 +118,9 @@ struct RootView: View {
     /// 全景へ移動した作品だけ、档の変化にも枠を追従させる。近所を見ているときの
     /// 作品選択は画角を保つ。対象 ID を持つことで、別作品へ古い追従を持ち越さない。
     @State private var workFitID: Int?
+    /// 近所を見ていて画角を保ったまま開いた作品。この作品では地標カードから戻っても全景へ
+    /// 寄せない（見ていた近所を奪わない）。全景で開いた作品は従来どおり戻ったら全景へ。
+    @State private var preservedWorkViewportID: Int?
     @State private var workFitTask: Task<Void, Never>?
     /// 選んだ地標の縦位置を実測で置き直す補正の待ち（`schedulePlacement`）。
     @State private var revealTask: Task<Void, Never>?
@@ -179,6 +182,28 @@ struct RootView: View {
             // 落ち着いた後の姿がここに 1 回だけ届く（同一フレーム内の複数変更はまとめて 1 回）。
             .onChange(of: routerStack) { _, _ in syncStack() }
             .onChange(of: router.workCard) { _, new in didOpenWork(new) }
+            // 地標カードを閉じてその作品カードへ**戻った**ときは全点が収まる画へ寄せ直す —— 寄った
+            // ままだと「一覧に戻ったのに地図は別の話をしている」状態になる。これがあるので
+            // 中/大档には「全部点位」の釦を置かない（`WorkCardSheet`）。ただし近所を見ていて
+            // 画角を保ったまま開いた作品（`preservedWorkViewportID`）は、その近所のまま残す。
+            // 地標カードの作品 chip から開いた場合は `focusWork` が地標カードを畳みつつ作品カードを
+            // 立てる＝同じ更新で `didOpenWork` も走る。どちらの onChange が先かに依存しないよう、
+            // 判定は 1 拍置いて `didOpenWork` の結果（全景へ寄せた／画角を保った）を見てから行う。
+            .onChange(of: router.pointCard) { old, new in
+                guard let old, new == nil else { return }
+                Task { @MainActor in
+                    guard
+                        router.pointCard == nil,
+                        let work = router.workCard, work.id == old.bangumiID,
+                        workFitID != work.id,
+                        preservedWorkViewportID != work.id
+                    else { return }
+                    // 帯が確定してから測りたいので、即時ではなく追従（防抖）に乗せる。
+                    workFitID = work.id
+                    lastWorkFitCardTop = nil
+                    scheduleWorkRefit()
+                }
+            }
             // 档が吸着したら枠を置き直す（畳めば中央へゆっくり収まる）。`PresentationDetent` は
             // 吸着後にしか変わらないので、拖动の途中に镜头が付いてくることはない。
             .onChange(of: detent) { _, _ in scheduleWorkRefit() }
@@ -681,16 +706,43 @@ struct RootView: View {
 
     /// 遠景では作品の広がりへ寄せ、視口作品 chips が使える近接レベルでは画角を保つ。
     /// 明示的な全景要求・深リンクのカメラは、通常選択の判定で上書きしない。
+    ///
+    /// 画角を保つのは**いまの画面にその作品の点が 1 つ以上ある**ときだけ。現在地で起動すると
+    /// 最初から z15 前後なので、ズームだけで決めると「作品浏览」や検索から遠くの作品を開いても
+    /// 地図が動かず、画面全体が圧暗レイヤーに覆われる（暗所 tap で作品モードを抜けてしまう）。
     private func didOpenWork(_ selection: WorkSelection?) {
         let hasExplicitCamera = selection != nil && explicitWorkCameraID == selection?.id
         explicitWorkCameraID = nil
+        preservedWorkViewportID = nil
         if workFitID != selection?.id { stopWorkFitFollowing() }
         guard let selection else { return }
         store.rememberVisit(bangumiID: selection.id)
         guard !hasExplicitCamera, workFitID != selection.id else { return }
-        guard let zoom = currentWorkSelectionZoom, zoom >= MapCameraPlanner.preserveWorkViewportMinZoom else {
+        guard
+            let zoom = currentWorkSelectionZoom,
+            zoom >= MapCameraPlanner.preserveWorkViewportMinZoom,
+            isWorkOnScreen(selection.id)
+        else {
             refitWork(selection.id)
             return
+        }
+        preservedWorkViewportID = selection.id
+    }
+
+    /// その作品の点がいまの表示範囲に 1 つでも入っているか。`currentWorkSelectionZoom` と同じく
+    /// 生の地図を優先し、まだ無ければ最後に静止したカメラで測る。どちらも無ければ false（＝寄せる）。
+    private func isWorkOnScreen(_ id: Int) -> Bool {
+        let points = store.pointsByBangumi[id] ?? []
+        if let mapView, mapView.bounds.width > 0 {
+            let rect = mapView.visibleMapRect
+            return points.contains { rect.contains(MKMapPoint($0.coordinate)) }
+        }
+        guard let region = router.cameraState?.region else { return false }
+        let latHalf = region.span.latitudeDelta / 2
+        let lngHalf = region.span.longitudeDelta / 2
+        return points.contains {
+            abs($0.coordinate.latitude - region.center.latitude) <= latHalf
+                && abs($0.coordinate.longitude - region.center.longitude) <= lngHalf
         }
     }
 
@@ -717,6 +769,8 @@ struct RootView: View {
     private func refitWork(_ id: Int, animated: Bool = true) {
         stopWorkFitFollowing()
         stopPlacing()
+        // 全景を明示的に求められた作品は、以後「地標から戻ったら全景へ」の対象に戻す。
+        preservedWorkViewportID = nil
         let coordinates = (store.pointsByBangumi[id] ?? []).map(\.coordinate)
         guard !coordinates.isEmpty else { return }
         workFitID = id
